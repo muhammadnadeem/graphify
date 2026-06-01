@@ -1509,7 +1509,7 @@ def main() -> None:
         print("    --top-k-edges N         per-symbol outbound edges in inspector (default 12)")
         print("    --label NAME            project label in header")
         print("  extract <path>          headless full extraction (AST + semantic LLM) for CI/scripts")
-        print("    --backend B             gemini|kimi|claude|openai|deepseek|ollama (default: whichever API key is set)")
+        print("    --backend B             gemini|kimi|claude|openai|deepseek|ollama|claude-cli|codex-cli")
         print("    --model M               override backend default model")
         print("    --mode deep             aggressive INFERRED-edge semantic extraction")
         print("    --max-workers N         AST extraction subprocess count (default: cpu_count)")
@@ -3046,7 +3046,7 @@ def main() -> None:
         # has an API key set.
         if len(sys.argv) < 3:
             print(
-                "Usage: graphify extract <path> [--backend gemini|kimi|claude|openai|deepseek|ollama] "
+                "Usage: graphify extract <path> [--backend gemini|kimi|claude|openai|deepseek|ollama|claude-cli|codex-cli] "
                 "[--model M] [--mode deep] [--out DIR] [--google-workspace] [--no-cluster] "
                 "[--max-workers N] [--token-budget N] [--max-concurrency N] "
                 "[--api-timeout S]",
@@ -3244,6 +3244,21 @@ def main() -> None:
                     print(
                         "error: backend 'claude-cli' requires the `claude` CLI on $PATH "
                         "(install Claude Code and run `claude` once to authenticate).",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+            elif backend == "codex-cli":
+                from graphify.llm import _codex_auth_configured, _resolve_codex_cli_command
+                try:
+                    _resolve_codex_cli_command()
+                    allow_no_key = _codex_auth_configured()
+                except RuntimeError:
+                    allow_no_key = False
+                if not allow_no_key:
+                    print(
+                        "error: backend 'codex-cli' requires the `codex` CLI on $PATH and "
+                        "ChatGPT auth under CODEX_HOME (run `codex login` or "
+                        "`codex login --device-auth`).",
                         file=sys.stderr,
                     )
                     sys.exit(1)

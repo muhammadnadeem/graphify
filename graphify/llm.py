@@ -116,6 +116,15 @@ BACKENDS: dict[str, dict] = {
         "temperature": 0,
         "max_tokens": 16384,
     },
+    "codex-cli": {
+        # Routes through OpenAI Codex CLI (`codex exec --json`) using ChatGPT-managed
+        # auth on disk (CODEX_HOME/auth.json) instead of OPENAI_API_KEY. Enables
+        # headless `graphify extract` in CI/Docker workers (e.g. ReviewPilot).
+        "default_model": "codex-chatgpt-plan",
+        "pricing": {"input": 0.0, "output": 0.0},
+        "temperature": 0,
+        "max_tokens": 16384,
+    },
 }
 
 
@@ -610,6 +619,161 @@ def _call_claude_cli(user_message: str, max_tokens: int = 8192, *, deep_mode: bo
     return result
 
 
+def _codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+
+
+def _codex_auth_configured() -> bool:
+    """True when ChatGPT-managed Codex credentials exist under CODEX_HOME."""
+    auth = _codex_home() / "auth.json"
+    try:
+        return auth.is_file() and auth.stat().st_size > 10
+    except OSError:
+        return False
+
+
+def _resolve_codex_cli_command() -> str:
+    """Return the Codex CLI executable path (Windows .cmd shim aware)."""
+    import platform
+    import shutil
+
+    if platform.system() == "Windows":
+        cmd_path = shutil.which("codex.cmd")
+        if cmd_path:
+            return cmd_path
+        if shutil.which("codex") is None:
+            raise RuntimeError(
+                "OpenAI Codex CLI not found on $PATH. Install from "
+                "https://github.com/openai/codex and run `codex login` once to authenticate."
+            )
+        return "codex"
+    resolved = shutil.which("codex")
+    if not resolved:
+        raise RuntimeError(
+            "OpenAI Codex CLI not found on $PATH. Install from "
+            "https://github.com/openai/codex and run `codex login` once to authenticate."
+        )
+    return resolved
+
+
+def _parse_codex_exec_jsonl(stdout: str) -> tuple[str, int, int, int, str | None]:
+    """Parse ``codex exec --json`` stdout (JSONL). Returns text, in, out, total, error."""
+    last_text = ""
+    err_msg: str | None = None
+    total_in = total_cached = total_out = 0
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev: dict = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        et = str(ev.get("type") or "")
+        if et == "error":
+            msg = str((ev.get("message") or ev.get("error", {}).get("message") or "codex error") or "")
+            if msg:
+                err_msg = msg
+        elif et == "turn.failed":
+            te = ev.get("error")
+            if isinstance(te, dict):
+                msg = str(te.get("message") or "").strip()
+                if msg:
+                    err_msg = msg
+        elif et == "turn.completed":
+            u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+            total_in += int(u.get("input_tokens") or 0)
+            total_cached += int(u.get("cached_input_tokens") or 0)
+            total_out += int(u.get("output_tokens") or 0)
+        elif et == "item.completed":
+            item = ev.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                t = str(item.get("text") or "")
+                if t:
+                    last_text = t
+    inp = total_in + total_cached
+    tot = inp + total_out if (inp or total_out) else 0
+    return last_text, inp, total_out, tot, err_msg
+
+
+def _call_codex_cli(user_message: str, max_tokens: int = 8192, *, deep_mode: bool = False) -> dict:
+    """Call OpenAI Codex via ``codex exec --json`` (ChatGPT-managed auth on disk).
+
+    Mirrors ``claude-cli``: no OPENAI_API_KEY; uses CODEX_HOME session files instead.
+    Semantic extraction only returns JSON in the agent message (read-only sandbox).
+    """
+    import shlex
+    import subprocess
+
+    codex_cmd = _resolve_codex_cli_command()
+    if not _codex_auth_configured():
+        home = _codex_home()
+        raise RuntimeError(
+            f"Codex auth not configured under {home}. Run `codex login` (or "
+            f"`codex login --device-auth`) with CODEX_HOME={home}."
+        )
+    sandbox = (os.environ.get("GRAPHIFY_CODEX_CLI_SANDBOX") or "read-only").strip() or "read-only"
+    timeout_s = 600
+    try:
+        timeout_s = max(30, int(os.environ.get("GRAPHIFY_CODEX_CLI_TIMEOUT", "600")))
+    except ValueError:
+        pass
+
+    cmd: list[str] = [codex_cmd, "exec", "--json", "--skip-git-repo-check", "--sandbox", sandbox]
+    extra = (os.environ.get("GRAPHIFY_CODEX_EXEC_EXTRA_ARGS") or "").strip()
+    if extra:
+        try:
+            cmd.extend(shlex.split(extra))
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Invalid GRAPHIFY_CODEX_EXEC_EXTRA_ARGS (shell quoting): {exc}"
+            ) from exc
+    cli_model = os.environ.get("GRAPHIFY_CODEX_CLI_MODEL", "").strip()
+    if cli_model:
+        cmd.extend(["-c", f'model="{cli_model}"'])
+    cmd.append("-")
+
+    prompt = f"{_extraction_system(deep=deep_mode).strip()}\n\n---\n\n{user_message.strip()}"
+    proc = subprocess.run(
+        cmd,
+        input=prompt,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=timeout_s,
+        check=False,
+        env=dict(os.environ),
+    )
+    if proc.returncode != 0:
+        err_blob = (proc.stderr or proc.stdout or "")[:500]
+        hint = ""
+        low = err_blob.lower()
+        if "401" in low or "refresh_token" in low or "sign in again" in low:
+            hint = (
+                f" Re-authenticate: CODEX_HOME={_codex_home()} "
+                "`codex logout && codex login --device-auth`."
+            )
+        raise RuntimeError(f"codex exec exited {proc.returncode}: {err_blob}{hint}")
+
+    raw_content, inp, outp, _tot, transport_err = _parse_codex_exec_jsonl(proc.stdout or "")
+    if transport_err and not raw_content.strip():
+        raise RuntimeError(f"codex exec error: {transport_err}")
+
+    result = _parse_llm_json(raw_content or "{}")
+    result["input_tokens"] = inp
+    result["output_tokens"] = outp
+    result["model"] = cli_model or os.environ.get("GRAPHIFY_CODEX_CLI_MODEL", "").strip() or "codex-chatgpt-plan"
+    result["finish_reason"] = "stop"
+    if _response_is_hollow(raw_content, result):
+        print(
+            "[graphify] codex-cli returned a hollow response; treating as "
+            "truncation so adaptive retry can bisect the chunk.",
+            file=sys.stderr,
+        )
+        result["finish_reason"] = "length"
+    return result
+
+
 def _call_bedrock(model: str, user_message: str, max_tokens: int = 8192, *, deep_mode: bool = False) -> dict:
     """Call AWS Bedrock via boto3 Converse API using the standard AWS credential chain."""
     try:
@@ -695,7 +859,7 @@ def extract_files_direct(
             file=sys.stderr,
         )
         key = "ollama"
-    if not key and backend not in ("bedrock", "claude-cli"):
+    if not key and backend not in ("bedrock", "claude-cli", "codex-cli"):
         raise ValueError(
             f"No API key for backend '{backend}'. "
             f"Set {_format_backend_env_keys(backend)} or pass api_key=."
@@ -708,6 +872,8 @@ def extract_files_direct(
         return _call_claude(key, mdl, user_msg, max_tokens=max_out, deep_mode=deep_mode)
     if backend == "claude-cli":
         return _call_claude_cli(user_msg, max_tokens=max_out, deep_mode=deep_mode)
+    if backend == "codex-cli":
+        return _call_codex_cli(user_msg, max_tokens=max_out, deep_mode=deep_mode)
     if backend == "bedrock":
         return _call_bedrock(mdl, user_msg, max_tokens=max_out, deep_mode=deep_mode)
     return _call_openai_compat(
@@ -1033,6 +1199,9 @@ def extract_corpus_parallel(
     # over session state. Force serial unless the user explicitly opts in.
     if backend == "claude-cli" and os.environ.get("GRAPHIFY_CLAUDE_CLI_PARALLEL", "").strip() != "1":
         max_concurrency = 1
+    # codex-cli: ChatGPT refresh tokens are single-use; parallel exec races auth refresh.
+    if backend == "codex-cli" and os.environ.get("GRAPHIFY_CODEX_CLI_PARALLEL", "").strip() != "1":
+        max_concurrency = 1
     workers = max(1, min(max_concurrency, total))
     if workers == 1:
         # Avoid thread pool overhead for single-worker runs (and keep
@@ -1105,7 +1274,7 @@ def _call_llm(prompt: str, *, backend: str, max_tokens: int = 200) -> str:
         ollama_url = os.environ.get("OLLAMA_BASE_URL", cfg.get("base_url", ""))
         _validate_ollama_base_url(ollama_url)
         key = "ollama"
-    if not key and backend not in ("bedrock", "claude-cli"):
+    if not key and backend not in ("bedrock", "claude-cli", "codex-cli"):
         raise ValueError(
             f"No API key for backend '{backend}'. Set {_format_backend_env_keys(backend)}."
         )
@@ -1144,6 +1313,28 @@ def _call_llm(prompt: str, *, backend: str, max_tokens: int = 200) -> str:
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"claude -p produced unparseable JSON envelope: {exc}") from exc
         return envelope.get("result", "")
+
+    if backend == "codex-cli":
+        import subprocess
+
+        codex_cmd = _resolve_codex_cli_command()
+        sandbox = (os.environ.get("GRAPHIFY_CODEX_CLI_SANDBOX") or "read-only").strip() or "read-only"
+        proc = subprocess.run(
+            [codex_cmd, "exec", "--json", "--skip-git-repo-check", "--sandbox", sandbox, "-"],
+            input=prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=600,
+            check=False,
+            env=dict(os.environ),
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"codex exec exited {proc.returncode}: {proc.stderr.strip()[:500]}")
+        text, _, _, _, err = _parse_codex_exec_jsonl(proc.stdout or "")
+        if err and not text.strip():
+            raise RuntimeError(f"codex exec error: {err}")
+        return text
 
     if backend == "bedrock":
         try:
@@ -1249,7 +1440,10 @@ def detect_backend() -> str | None:
         _validate_ollama_base_url(ollama_url)
         return "ollama"
     for name in BACKENDS:
-        if name not in ("gemini", "kimi", "claude", "openai", "deepseek", "bedrock", "ollama", "claude-cli"):
+        if name not in (
+            "gemini", "kimi", "claude", "openai", "deepseek", "bedrock", "ollama",
+            "claude-cli", "codex-cli",
+        ):
             if _get_backend_api_key(name):
                 return name
     return None
